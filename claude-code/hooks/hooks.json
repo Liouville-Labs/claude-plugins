@@ -1,13 +1,28 @@
 {
   "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 5}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 5}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window pre 2>/dev/null || true", "timeout": 5}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window post 2>/dev/null || true", "timeout": 5}]}
+    ],
+    "PostToolUseFailure": [
+      {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window post 2>/dev/null || true", "timeout": 5}]}
+    ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10 }] }
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
     ],
     "PreCompact": [
-      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10 }] }
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10 }] }
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
     ]
   }
 }

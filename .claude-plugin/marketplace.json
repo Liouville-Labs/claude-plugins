@@ -6,7 +6,7 @@
     {
       "name": "biddle",
       "source": "./claude-code",
-      "description": "A private list of the work you ask your agent for, and where each piece stands in GitHub."
+      "description": "A list of the work you ask your agent for, private unless you share it, and where each piece stands in GitHub."
     }
   ]
 }

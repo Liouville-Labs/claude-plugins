@@ -1,0 +1,134 @@
+#!/bin/sh
+# biddle-window: the board gate's tool-call windows (plugin 0.2.0, Claude Code's PreToolUse and PostToolUse on Bash and
+# EnterWorktree). Plain sh around git and awk, so a tool call pays no Node start-up.
+#
+#   biddle-window pre    before a tool call: keeps the time, the repository's branch heads (git for-each-ref refs/heads,
+#                        shared by every worktree of the repository) and its remote-tracking heads under the call's id
+#   biddle-window post   after it (PostToolUse and PostToolUseFailure): reads them again in the same repository and appends
+#                        the window to this session's file (sessions/<hashed session id>.t.jsonl, read by biddle-sync at
+#                        Stop): its start and end, and each branch whose head changed or that appeared AND that the call
+#                        made a commit on: among the commits its new head reaches and no head or remote-tracking ref from
+#                        before the call reaches, one is committed inside the window (start - 2 s to end + 2 s) and, when
+#                        git knows the identity it commits with there (git var GIT_COMMITTER_IDENT), by that identity. A commit, amend, rebase, cherry-pick or merge
+#                        in the call counts, pushed or not; commits it only fetched (fetch and checkout, pull --ff-only, a
+#                        later fast-forward) were committed before or by someone else and do not.
+#   biddle-window moved <pre> <post>   the head comparison alone (the tests): the branch names of <post> (lines
+#                        "<sha> <name>") whose line is not in <pre>
+#
+# From the hook's JSON it reads only session_id, tool_use_id and cwd; never the command, the transcript or anything else.
+# It prints nothing, sends nothing anywhere, and any failure is exit 0. Files are mode 0600 under <config>/sessions/: the
+# window file (named by the tool call's id) is deleted at Post; the session file keeps worktree paths, the repository's git
+# directory and branch names, locally, so that Stop can sync that repository; it is named by a hash of the session id.
+# Works with old git: no --path-format (2.31), no option lines on rev-list --stdin (2.42); the date filter is rev-list's
+# --max-age/--min-age (committer date, seconds), in git since 1.0, and the identity rev-list's -F -i --committer (git var GIT_COMMITTER_IDENT). Git runs against the repository's git directory, so a
+# call that removes its own worktree still counts.
+
+umask 077
+exec 2>/dev/null
+
+# The "<sha> <name>" lines of the second file that are not in the first (its lines after `skip`): a head that changed, or
+# a branch that appeared.
+MOVED='FILENAME == ARGV[1] { if (FNR > skip) seen[$0] = 1; next } !($0 in seen) { print }'
+
+if [ "$1" = moved ]; then
+  awk -v skip=0 "$MOVED" "$2" "$3" | sed 's/^[0-9a-f]* //'
+  exit 0
+fi
+
+case "$1" in pre|post) ;; *) exit 0 ;; esac
+case "$BIDDLE_GATE" in [Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) exit 0 ;; esac
+
+config="${BIDDLE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/biddle}"
+# Not connected (no token file): nothing to do. Only its presence is checked.
+[ -f "$config/credentials" ] || exit 0
+
+# One sed over the hook's JSON: the two ids (safe characters only) and the cwd (no quote or backslash), one per line (the
+# newline is in each replacement: BSD sed ends no output line with one when the input's last line has none).
+fields=$(sed -n 'h
+s/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_.:-]*\)".*/s \1\
+/p
+g
+s/.*"tool_use_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_.:-]*\)".*/t \1\
+/p
+g
+s/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/c \1\
+/p') || exit 0
+sid= tid= cwd=
+nl='
+'
+rest=$fields
+while [ -n "$rest" ]; do
+  line=${rest%%"$nl"*}
+  case "$line" in "s "*) sid=${line#s } ;; "t "*) tid=${line#t } ;; "c "*) cwd=${line#c } ;; esac
+  [ "$line" = "$rest" ] && break
+  rest=${rest#*"$nl"}
+done
+[ -n "$sid" ] && [ -n "$tid" ] || exit 0
+
+dir="$config/sessions"
+win="$dir/w.$tid"
+heads() {
+  GIT_OPTIONAL_LOCKS=0 git --git-dir="$1" for-each-ref --format='%(objectname) %(refname:lstrip=2)' refs/heads
+}
+
+if [ "$1" = pre ]; then
+  [ -n "$cwd" ] || exit 0
+  where=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" rev-parse --show-toplevel --git-common-dir) || exit 0
+  top=${where%%"$nl"*}
+  rel=${where#*"$nl"}
+  [ -n "$top" ] && [ -n "$rel" ] && [ "$top" != "$where" ] || exit 0
+  # --git-common-dir may be relative to the directory git ran in; resolved here (no --path-format before git 2.31).
+  common=$(cd "$cwd" && cd "$rel" && pwd -P) || exit 0
+  case "$top$common" in *'"'*|*'\'*) exit 0 ;; esac
+  if command -v sha256sum >/dev/null 2>&1; then key=$(printf 'session:%s' "$sid" | sha256sum)
+  else key=$(printf 'session:%s' "$sid" | openssl dgst -sha256 -r)
+  fi
+  key=$(printf '%.16s' "$key")
+  case "$key" in *[!0-9a-f]*|'') exit 0 ;; esac
+  [ -d "$dir" ] || mkdir -p "$dir" || exit 0
+  # Line 5 on: "<sha> <branch>" for each head, then "^<sha>" for each remote-tracking head (never equal to a head line).
+  { printf '%s\n%s\n%s\n%s\n' "$top" "$common" "$key" "$(date +%s)"; heads "$common"
+    GIT_OPTIONAL_LOCKS=0 git --git-dir="$common" for-each-ref --format='^%(objectname)' refs/remotes; } > "$win"
+  exit 0
+fi
+
+# post
+[ -f "$win" ] || exit 0
+{ read -r top; read -r common; read -r key; read -r start; } < "$win"
+end=$(date +%s)
+case "$key" in *[!0-9a-f]*|'') rm -f "$win"; exit 0 ;; esac
+case "$start$end" in *[!0-9]*|'') rm -f "$win"; exit 0 ;; esac
+case "$common" in /*) ;; *) rm -f "$win"; exit 0 ;; esac
+moved=$(heads "$common" | awk -v skip=4 "$MOVED" "$win" -)
+list=
+if [ -n "$moved" ]; then
+  # Work is a commit this call made: not reached by any head or remote-tracking ref from before the call (^<sha> lines on
+  # stdin), committed inside the window.
+  sed '1,4d; s/ .*//; s/^\([0-9a-f]\)/^\1/' "$win" > "$win.not"
+  # The identity git commits with in the worktree the command ran in (git var: committer.email, user.email, worktree and
+  # includeIf config, GIT_COMMITTER_EMAIL and EMAIL of the hook's environment): a commit by anyone else (a teammate's,
+  # fetched) is not this call's work. Only an identity set somewhere counts (git's guess from the host name is not one);
+  # unknown (none set, git var fails, the worktree is gone): the time rule alone.
+  email=
+  if [ -n "$cwd" ] && { [ -n "$GIT_COMMITTER_EMAIL" ] || [ -n "$EMAIL" ] \
+      || GIT_OPTIONAL_LOCKS=0 git -C "$cwd" config --get committer.email >/dev/null \
+      || GIT_OPTIONAL_LOCKS=0 git -C "$cwd" config --get user.email >/dev/null; } \
+    && ident=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" var GIT_COMMITTER_IDENT); then
+    case "$ident" in *'<'*'>'*) email=${ident#*<}; email=${email%%>*} ;; esac
+  fi
+  while read -r sha name; do
+    case "$name" in ''|*'"'*) continue ;; esac
+    if [ -n "$email" ]; then
+      found=$(GIT_OPTIONAL_LOCKS=0 git --git-dir="$common" rev-list -n1 --max-age=$((start - 2)) --min-age=$((end + 2)) -F -i --committer="<$email>" "$sha" --stdin < "$win.not")
+    else
+      found=$(GIT_OPTIONAL_LOCKS=0 git --git-dir="$common" rev-list -n1 --max-age=$((start - 2)) --min-age=$((end + 2)) "$sha" --stdin < "$win.not")
+    fi
+    [ -n "$found" ] || continue
+    list="$list${list:+,}{\"name\":\"$name\",\"sha\":\"$sha\"}"
+  done <<MOVED_LINES
+$moved
+MOVED_LINES
+fi
+printf '{"dir":"%s","common":"%s","start":%s,"end":%s,"branches":[%s]}\n' "$top" "$common" "$start" "$end" "$list" >> "$dir/$key.t.jsonl"
+rm -f "$win" "$win.not"
+exit 0

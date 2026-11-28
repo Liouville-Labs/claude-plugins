@@ -1,6 +1,6 @@
 # Biddle plugins
 
-Biddle keeps a private list of the work you ask your coding agent for, and where each piece stands in GitHub. Only you see it. An item is done when GitHub shows it merged into the default branch, never because an agent said so.
+Biddle keeps a private list of the work you ask your coding agent for, and where each piece stands in GitHub. It is private unless you share it with your teammates. An item is done when GitHub shows it merged into the default branch, never because an agent said so.
 
 ## Claude Code
 
@@ -13,7 +13,7 @@ Then run `/biddle:setup` in Claude Code. The plugin bundles:
 
 - Biddle's MCP server (`https://api.askbiddle.ai/mcp`); sign in from `/mcp`.
 - The `biddle-work-tracking` skill: when your agent records a piece of work, and the rule that finished is not done.
-- A hook (`bin/biddle-sync`) on `Stop`, `PreCompact` and `SessionEnd` that reports your branches with commits not in the default branch.
+- A hook (`bin/biddle-sync`) on `Stop`, `PreCompact` and `SessionEnd` that reports your branches with commits not in the default branch, and from 0.2.0 holds your agent to your board: on `SessionStart` and `UserPromptSubmit` it shows the agent your open items and the rule (local reads only, nothing sent), before and after each `Bash` call (and `EnterWorktree`, subagents' calls included; `PreToolUse`, `PostToolUse`, `PostToolUseFailure`) `bin/biddle-window` (plain sh) reads the branch heads of the repository the call's working directory is in (any worktree of it) and keeps, locally in `sessions/`, the call's start and end and the branches that moved or appeared with a commit the call made (one no earlier head or remote-tracking branch has, committed during the call, by the identity git commits with in that worktree (`git var GIT_COMMITTER_IDENT`) when one is set; fetched commits do not count); `sessions/` also holds the branches already asked about (asked), those found already held by an item at their head sha (seen), and a running call's short-lived file with the branch and remote-tracking head shas, a session's files deleted a week after its most recent write, also with the gate off; at `Stop`, only when there are such branches and the last answer allows adding, it syncs in the foreground and, for those Biddle names as holding work no item holds, asks the agent once per branch to record the ones that are its work and leave the rest (a branch whose reflog dates the move to a moment another session's call was also running is marked as possibly another session's). Every other `Stop` reports in a detached child as 0.1.0 did. `BIDDLE_GATE=off` turns the gate off. Known limits: a commit made by a command still running in the background after its tool call returned is not seen; a branch another process moved during a call is listed too, and the text asks rather than asserts; times are whole seconds; a commit under another identity (one set only inside the command is invisible to the hook), or one that keeps an old or future committer date (`--committer-date-is-author-date`, a hand-set `GIT_COMMITTER_DATE`), is not seen.
 
 Update with `claude plugin update biddle@askbiddle`.
 
