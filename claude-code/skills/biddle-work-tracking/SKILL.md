@@ -11,7 +11,7 @@ description: Keep the person's Biddle action-item list (private unless they shar
 
 **Tools** (Biddle's MCP server):
 
-- `track_action_item`: one call per piece of work the person asks for, with a short title in their words and a `client_key` you keep for that piece (for example `<session id>:<slug>`). Call it again with the same `client_key` when the piece gets a `repo` and `branch`, a `pr_url`, a one-line `note` of what was agreed, or `status: "finished"`.
+- `track_action_item`: one call per piece of work the person asks for, with a short title in their words and a `client_key` you keep for that piece (for example `<session id>:<slug>`). Call it again with the same `client_key` when the piece gets a `repo` and `branch`, a `pr_url`, a one-line `note` of what was agreed, or `status: "finished"`. Name the larger piece of work it belongs to with `project`, reusing a name from the answer's `projects` or from `list_action_items` when it is the same work, and leave it out for a one-off or when you are not sure; a part may leave it out: it takes its effort's project. Send `product` only when the repository does not already say which product the work is for.
 - `list_action_items`: their open and finished-but-not-merged items, newest first. Useful at the start of a session to pick up what is still open in this repository.
 - `report_local_state`: a snapshot of the repository's unmerged branches. The plugin's hook already sends it at the end of every turn; call it yourself only when the person asks you to sync.
 - `mark_branch_scratch`: says a branch is not a piece of work (a scratch or throwaway branch), so it stops counting as work nobody recorded.

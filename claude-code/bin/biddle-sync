@@ -3,17 +3,28 @@
 //
 // At the end of an agent turn or session it reads the git state of the session's repository (branch names, head shas,
 // ahead and behind counts against the default branch, commit dates) and sends one report_local_state call to Biddle,
-// which keeps it on its person's action-item list (private unless they share it). From 0.3.0 it also sends facts about
-// those branches: which of them contain which (contained_in: one branch's latest commit is part of another's history; names of the same report), whether each one's
-// changes are already in the default branch (in_default: local, remote, no or unknown), whether it is checked out in a
-// worktree under .claude/worktrees/ (agent_worktree), whether every such branch is listed (complete), how many commits
-// the local default branch has that the remote one lacks (default_ahead), and an opaque key for this clone (clone_key:
-// a hash of the clone's git directory with a random salt kept in salt, mode 0600, so neither the path nor the salt is
-// sent). It never sends the transcript (transcript_path is never opened, last_assistant_message and prompt are never
-// read), file contents, diffs, commit messages or paths, and sends nothing for a repository whose origin is not
-// github.com or that Biddle refused (cached a day in skip.json). As a hook it never fails the agent: any failure is exit 0
-// with nothing printed (git within 2 s, the request within 5 s; git cherry, for in_default, only in the detached child,
-// within its own 3 s, its answers kept in state.json by clone, branch and head).
+// which keeps it on its person's action-item list (private unless they share it).
+//
+// Nothing about a repository is sent, not even its name, unless Biddle said that tracking is on for the person and that it
+// may track this repository for them (0.3.1). The hook asks that first, with the token and nothing else (resources/read of
+// biddle://track/repositories), and uses the answer 15 minutes, a no as much as a yes (tracked.json, mode 0600, for the
+// token and server it was given to). The answer lists marks (hashes), not names; the hook looks for the mark of the
+// repository it is in. Tracking turned off is noticed at the next answer, or before that when Biddle refuses a report;
+// turned on again, at the next answer; a new token has no answer yet, so the first turn after --login asks and reports.
+// Without an answer (no network, a server older than the question) nothing is sent: sending to find out what Biddle refuses
+// is what 0.3.0 did.
+//
+// From 0.3.0 it also sends facts about those branches: which of them contain which (contained_in: one branch's latest
+// commit is part of another's history; names of the same report), whether each one's changes are already in the default
+// branch (in_default: local, remote, no or unknown), whether it is checked out in a worktree under .claude/worktrees/
+// (agent_worktree), whether every such branch is listed (complete), how many commits the local default branch has that
+// the remote one lacks (default_ahead), and an opaque key for this clone (clone_key: a hash of the clone's git
+// directory with a random salt kept in salt, mode 0600, so neither the path nor the salt is sent). It never sends the
+// transcript (transcript_path is never opened, last_assistant_message and prompt are never read), file contents, diffs,
+// commit messages or paths, and sends nothing for a repository whose origin is not github.com. As a hook it never fails
+// the agent: any failure is exit 0 with nothing printed (git within 2 s, a request within 5 s, the question and the
+// report together where the agent waits; git cherry, for in_default, only in the detached child, within its own 3 s,
+// its answers kept in state.json by clone, branch and head).
 //
 // The board gate (0.2.0, Claude Code only; BIDDLE_GATE=off turns it off). Biddle's answer names, for this repository, the
 // branches with work no item holds (untitled), the person's open items and whether a connection of theirs may add tasks;
@@ -37,18 +48,25 @@
 //   PreCompact, SessionEnd   report in a detached child, print nothing (PreCompact's stdout would steer the summary).
 //
 //   biddle-sync --client claude-code|codex|cursor   the hook (reads the hook's JSON on stdin)
-//   biddle-sync --check [--cwd <dir>]               what it would send from here, sent now, and Biddle's answer
-//   biddle-sync --print [--cwd <dir>]               what it would send from here and a count per fact; sends nothing
+//   biddle-sync --check [--cwd <dir>]               asks now, then what it would send from here, sent now, and Biddle's answer
+//   biddle-sync --print [--cwd <dir>]               what it would send from here and a count per fact; sends and asks nothing
 //   biddle-sync --login                             save a personal access token (asked for with the input hidden)
 //
 // Node 18 or later, no dependencies. Written with dynamic imports so it runs as CommonJS or as ESM.
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const DEFAULT_API = 'https://api.askbiddle.ai';
 const GIT_BUDGET_MS = 2000;
 const NETWORK_TIMEOUT_MS = 5000;
 const SKIP_MS = 24 * 3600 * 1000;
-const BACKOFF_MS = 15 * 60 * 1000;
+// How long Biddle's answer on what it may track is used, a no as much as a yes; and how soon a question that got no answer
+// (no network, a busy server) is asked again, where a later turn can still report (opts.askAgain: where none can).
+const ANSWER_MS = 15 * 60 * 1000;
+const ASK_AGAIN_MS = 60 * 1000;
+// How long a Stop that waits for other repositories holds back the session's own detached report for their question's answer,
+// so that one question serves both; later than this the detached report asks on its own.
+const QUESTION_WAIT_MS = 1000;
+const TRACKED_URI = 'biddle://track/repositories';
 const SAME_SNAPSHOT_MS = 15 * 60 * 1000;
 const NOTICE_EVERY_MS = 24 * 3600 * 1000;
 // The server's cap (TRACK_LIMITS.branches); more unmerged branches than this send complete: false.
@@ -202,7 +220,7 @@ const WORDS = {
   en: {
     stale: (latest) => `Biddle: biddle-sync ${latest} is out (you have ${VERSION}). Update with: claude plugin update biddle@askbiddle`,
     staleOther: (latest) => `biddle-sync ${latest} is out (you have ${VERSION}). Update with: npx @askbiddle/agent-setup@latest`,
-    noToken: 'No token yet. Make one in Biddle Settings > Agent access with "Action items" checked, then run: biddle-sync --login',
+    noToken: 'No token yet. Make one in Biddle Settings › Agent access with "Action items" checked, then run: biddle-sync --login',
     badMode: (p) => `${p} can be read by other users of this computer; run: chmod 600 "${p}"`,
     tokenOk: (p) => `Token: ${p}`,
     noRepo: 'Not inside a git repository.',
@@ -212,8 +230,9 @@ const WORDS = {
     sent: (o) => o.unchanged ? 'Biddle: up to date (nothing changed since the last snapshot).' : `Biddle: ${o.created ?? 0} item(s) added, ${o.updated ?? 0} updated. ${o.url ?? ''}`.trim(),
     unauthorized: 'Biddle refused the token (expired or revoked). Make a new one and run: biddle-sync --login',
     scope: 'This token cannot write action items. Make a token with "Action items" checked and run: biddle-sync --login',
-    off: 'Action-item tracking is off for you. Turn on "Track my sessions\' action items" in Biddle Settings > Agent access.',
-    refused: 'Biddle refused this repository: it is not in your workspace\'s GitHub installation.',
+    off: 'Action-item tracking is off for you. Turn on "Track my coding work" in Biddle Settings › Agent access.',
+    refused: 'This repository is not in your workspace\'s GitHub installation, so nothing is sent from it.',
+    oldServer: 'This Biddle server cannot say which repositories it may track, so nothing is sent.',
     denied: (why) => `Biddle refused agent access: ${why}`,
     failed: (why) => `Could not reach Biddle: ${why}`,
     loginPrompt: 'Paste your Biddle token (input hidden): ',
@@ -228,11 +247,12 @@ const WORDS = {
       `in_default: no ${f.in_default.no}, local ${f.in_default.local}, remote ${f.in_default.remote}, unknown ${f.in_default.unknown}`,
       `agent_worktree: ${f.agent_worktree}`,
       `contained_in: ${f.contained === null ? 'not sent (too many commits, or out of time)' : `${f.contained} contained in another listed branch`}`,
+      ...(f.listed ? [] : ['The hook asks Biddle first, and sends this only if Biddle may track this repository for you.']),
       'Nothing was sent.',
     ].join('\n'),
     gateOn: 'Board gate: on. When a turn ends and the session\'s commands made commits on branches that no item holds, the hook asks the agent to record the ones that are its work before it stops (once per branch). Turn it off with BIDDLE_GATE=off.',
     gateOff: 'Board gate: off (BIDDLE_GATE=off). The hook only reports branches.',
-    readOnly: 'None of your connections may add tasks, so the gate never asks the agent to record anything. Allow one in Biddle Settings > Agent access.',
+    readOnly: 'None of your connections may add tasks, so the gate never asks the agent to record anything. Allow one in Biddle Settings › Agent access.',
     untitled: (names) => `Branches here with work no item holds: ${names}`,
   },
   ko: {
@@ -249,7 +269,8 @@ const WORDS = {
     unauthorized: 'Biddle이 토큰을 거부했어요(만료 또는 취소). 새로 만든 뒤 실행하세요: biddle-sync --login',
     scope: '이 토큰으로는 작업 항목을 쓸 수 없어요. "작업 항목"을 체크한 토큰을 만든 뒤 실행하세요: biddle-sync --login',
     off: '작업 항목 추적이 꺼져 있어요. Biddle 설정 > 에이전트 접근에서 "내 세션의 작업 항목 추적"을 켜세요.',
-    refused: 'Biddle이 이 저장소를 거부했어요. 워크스페이스의 GitHub 설치에 없는 저장소예요.',
+    refused: '이 저장소가 워크스페이스의 GitHub 설치에 없어서 여기서는 아무것도 보내지 않아요.',
+    oldServer: '이 Biddle 서버가 어떤 저장소를 추적해도 되는지 답하지 못해서 아무것도 보내지 않아요.',
     denied: (why) => `Biddle이 에이전트 접근을 거부했어요: ${why}`,
     failed: (why) => `Biddle에 연결하지 못했어요: ${why}`,
     loginPrompt: 'Biddle 토큰을 붙여넣으세요(입력은 보이지 않아요): ',
@@ -264,6 +285,7 @@ const WORDS = {
       `in_default: no ${f.in_default.no}, local ${f.in_default.local}, remote ${f.in_default.remote}, unknown ${f.in_default.unknown}`,
       `agent_worktree: ${f.agent_worktree}개`,
       `contained_in: ${f.contained === null ? '안 보냄(커밋이 너무 많거나 시간 초과)' : `다른 브랜치에 들어 있는 브랜치 ${f.contained}개`}`,
+      ...(f.listed ? [] : ['훅은 먼저 Biddle에 묻고, 이 저장소를 추적해도 될 때만 이걸 보내요.']),
       '아무것도 보내지 않았어요.',
     ].join('\n'),
     gateOn: '보드 게이트: 켜짐. 세션의 명령이 브랜치에 커밋을 만들었는데 그 작업을 담은 항목이 없는 채로 턴이 끝나면, 훅이 에이전트에게 그중 자기 작업인 것을 멈추기 전에 기록하라고 요청해요(브랜치마다 한 번). 끄려면 BIDDLE_GATE=off.',
@@ -296,7 +318,7 @@ async function main() {
     || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'biddle');
   const credentialsPath = path.join(configDir, 'credentials');
   const statePath = path.join(configDir, 'state.json');
-  const skipPath = path.join(configDir, 'skip.json');
+  const trackedPath = path.join(configDir, 'tracked.json');
 
   function readJson(p) {
     try {
@@ -352,7 +374,7 @@ async function main() {
   function gitWithin(defaultMs) {
     // BIDDLE_SYNC_GIT_BUDGET_MS: a longer budget for a slow machine (and the tests); the defaults are the spec's 2 s and the gate's 1 s.
     const budget = Number.parseInt(process.env.BIDDLE_SYNC_GIT_BUDGET_MS || '', 10);
-    const deadline = Date.now() + (budget > 0 && budget <= 60000 ? budget : defaultMs);
+    let deadline = Date.now() + (budget > 0 && budget <= 60000 ? budget : defaultMs);
     // BIDDLE_SYNC_GATE_GIT_CALLS and BIDDLE_SYNC_GIT_CALLS (the tests): the gate's budget, or the report's, runs out after that
     // many git calls, as a slow machine's would.
     const knob = defaultMs === SESSION_GIT_BUDGET_MS ? 'BIDDLE_SYNC_GATE_GIT_CALLS' : defaultMs === GIT_BUDGET_MS ? 'BIDDLE_SYNC_GIT_CALLS' : '';
@@ -369,6 +391,13 @@ async function main() {
     });
     /** Whether the budget is used up (a null answer then says nothing about the repository). */
     run.spent = () => Date.now() >= deadline || made >= calls;
+    /** Awaits what is not git's (Biddle's answer) without using up git's budget. */
+    run.aside = async (p) => {
+      const from = Date.now();
+      const v = await p;
+      deadline += Date.now() - from;
+      return v;
+    };
     return run;
   }
 
@@ -568,7 +597,8 @@ async function main() {
 
   /**
    * The repository's state (names, shas, counts, dates and facts about them; never a path or a commit message), or a reason
-   * it sends nothing. opts.cherry: git cherry may run (patchEqual). Fields beside the payload's (contained) are for --print.
+   * it sends nothing. opts.refusal(repo): that reason by Biddle's answer ({ skip, why? }), or null. opts.cherry: git cherry may
+   * run (patchEqual). Fields beside the payload's (contained) are for --print.
    */
   async function collect(cwd, opts = {}) {
     const git = gitWithin(GIT_BUDGET_MS);
@@ -578,6 +608,8 @@ async function main() {
     const remote = await git(['remote', 'get-url', 'origin'], top);
     const repo = remote ? githubRepo(remote) : null;
     if (!repo) return { skip: 'not_github' };
+    const refusal = await git.aside(opts.refusal(repo));
+    if (refusal) return { ...refusal, repo };
     const originHead = (await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], top))?.trim();
     const defaultBranch = originHead && originHead.startsWith('origin/') ? originHead.slice('origin/'.length) : 'main';
     const bases = new Map((await git(['for-each-ref', '--format=%(refname)%00%(objectname)', `refs/remotes/origin/${defaultBranch}`, `refs/heads/${defaultBranch}`], top) || '')
@@ -739,15 +771,15 @@ async function main() {
     });
   }
 
-  /** One request to Biddle: { outcome, result? } with outcome ok | unauthorized | scope | off | refused | error. */
-  async function send(body, bearer) {
+  /** One request to Biddle: { result, status }, or { outcome: unauthorized | scope | denied | unknown | error, why? }. */
+  async function post(body, bearer, ms) {
     let res;
     try {
       res = await fetch(`${apiBase()}/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bearer}`, 'user-agent': `biddle-sync/${VERSION}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, ms)),
       });
     } catch (err) {
       return { outcome: 'error', why: err && err.name === 'TimeoutError' ? 'timed out' : 'network error' };
@@ -760,14 +792,100 @@ async function main() {
     } catch {
       return { outcome: 'error', why: `HTTP ${res.status}` };
     }
-    // A tool Biddle does not list for this person (tracking off, or the policy) is an unknown tool.
-    // Agent access refused for the person or the workspace (the policy, the seat) is -32001.
-    if (msg && msg.error) return { outcome: msg.error.code === -32602 ? 'off' : msg.error.code === -32001 ? 'denied' : 'error', why: String(msg.error.message || '').slice(0, 200) };
-    const result = msg && msg.result && msg.result.structuredContent;
-    if (!result || typeof result !== 'object') return { outcome: 'error', why: `HTTP ${res.status}` };
+    // Agent access refused for the person or the workspace (the policy, the seat) is -32001. -32602 and -32601: a tool, a
+    // resource or a method Biddle does not have, or does not list for this person.
+    const { code, message } = (msg && msg.error) || {};
+    if (msg && msg.error) return { outcome: code === -32001 ? 'denied' : code === -32602 || code === -32601 ? 'unknown' : 'error', why: String(message || '').slice(0, 200) };
+    return { result: msg && msg.result, status: res.status };
+  }
+
+  /** One report: { outcome, result? } with outcome ok | unauthorized | scope | off | denied | refused | error. */
+  async function send(body, bearer, ms) {
+    const r = await post(body, bearer, ms);
+    // The report's tool is unknown to a person whose tracking is off (or to whom the policy does not give it).
+    if (r.outcome) return r.outcome === 'unknown' ? { ...r, outcome: 'off' } : r;
+    const result = r.result && r.result.structuredContent;
+    if (!result || typeof result !== 'object') return { outcome: 'error', why: `HTTP ${r.status}` };
     if (result.code === 'repo_not_in_workspace') return { outcome: 'refused', result };
-    if (msg.result.isError) return { outcome: 'error', why: String(result.error || 'refused').slice(0, 200), result };
+    if (r.result.isError) return { outcome: 'error', why: String(result.error || 'refused').slice(0, 200), result };
     return { outcome: 'ok', result };
+  }
+
+  /** Whether an answer is a whole yes: with the list, and the salt its marks were made with. */
+  const isYes = (a) => a.tracking === true && typeof a.salt === 'string' && Array.isArray(a.repositories);
+
+  /**
+   * What Biddle may track for this person, asked with the token and nothing else: { tracking: true, salt, repositories }, or
+   * { tracking: false, outcome } with outcome off | unauthorized | scope | denied | old_server; 'error' is no answer.
+   */
+  async function ask(bearer) {
+    const r = await post({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: TRACKED_URI } }, bearer, NETWORK_TIMEOUT_MS);
+    // A server older than the question has no such resource (tracking off is an answer of its own).
+    if (r.outcome) return { tracking: false, outcome: r.outcome === 'unknown' ? 'old_server' : r.outcome, why: r.why };
+    let a = null;
+    try {
+      a = JSON.parse(r.result.contents[0].text);
+    } catch {
+      // not the answer: below
+    }
+    if (a && a.tracking === false) return { tracking: false, outcome: 'off' };
+    if (a && isYes(a)) return { tracking: true, salt: a.salt, repositories: a.repositories };
+    return { tracking: false, outcome: 'error', why: `HTTP ${r.status}` };
+  }
+
+  /** The token and server an answer is for, hashed: another token or server has none yet. */
+  const answerKey = (bearer) => hashOf(`${apiBase()}\0${bearer}`).slice(0, 16);
+
+  /** The last answer this token got (tracked.json), whatever its age, or null: none, or a file that cannot be read as one. */
+  function lastAnswer(bearer) {
+    const a = readJson(trackedPath);
+    if (a.key !== answerKey(bearer) || typeof a.at !== 'number' || a.at > Date.now()) return null;
+    return isYes(a) || (a.tracking === false && typeof a.outcome === 'string') ? a : null;
+  }
+
+  /** The mark Biddle's answer lists a repository by (src/agent-access/mcp/track.ts repoMark). */
+  const markOf = (salt, repo) => hashOf(`${salt}\0${repo.toLowerCase()}`).slice(0, 16);
+  const lists = (a, repo) => a.tracking && a.repositories.includes(markOf(a.salt, repo));
+  /** Why, by an answer, nothing may be sent about the repository; null when it may. */
+  const refusalBy = (a, repo) => (lists(a, repo) ? null : a.tracking ? { skip: 'refused' } : { skip: a.outcome, why: a.why });
+
+  /** Keeps an answer asked for at `at`, unless a later one is there. What the agent is told goes with it: only the boards of listed repositories stay. */
+  function keepAnswer(bearer, at, a) {
+    const last = lastAnswer(bearer);
+    if (last && last.at > at) return;
+    writeJson(trackedPath, { key: answerKey(bearer), at, ...a });
+    const { board } = readJson(statePath);
+    updateState({
+      board: Object.fromEntries(Object.entries(board && typeof board === 'object' ? board : {}).filter(([repo]) => lists(a, repo))),
+      ...(a.tracking ? {} : { last: { at: new Date(at).toISOString(), outcome: a.outcome } }),
+    });
+  }
+
+  let asking = null;
+  /**
+   * Biddle's answer of now: the last one for ANSWER_MS (not for --check, opts.force), else asked for, once in this process
+   * however many repositories wait for it. A question that failed is left alone for ASK_AGAIN_MS, unless opts.askAgain: a
+   * report that has no later turn, or whose own Stop saw the failure.
+   */
+  async function answerNow(bearer, opts) {
+    const last = lastAnswer(bearer);
+    if (!opts.force && last && Date.now() - last.at < ANSWER_MS) return last;
+    const tried = readJson(statePath).unanswered;
+    const since = tried && tried.key === answerKey(bearer) ? Date.now() - tried.at : -1;
+    if (!opts.force && !opts.askAgain && since >= 0 && since < ASK_AGAIN_MS) return { tracking: false, outcome: 'error', why: 'no answer a moment ago' };
+    if (!asking) {
+      const at = Date.now();
+      asking = ask(bearer).then((a) => {
+        try {
+          if (a.outcome === 'error') updateState({ unanswered: { key: answerKey(bearer), at } });
+          else keepAnswer(bearer, at, a);
+        } catch {
+          // not kept: this turn has its answer, the next one asks again
+        }
+        return a;
+      });
+    }
+    return asking;
   }
 
   function newer(a, b) {
@@ -777,26 +895,28 @@ async function main() {
     return false;
   }
 
-  /** Records what Biddle said: the skip cache, the back-off after a refused token, the latest hook version. */
-  function remember(repo, snapshotHash, answer) {
+  /** Records what Biddle said to a report: its answer on tracking when it refused, what was sent, the board, the latest hook version. */
+  function remember(repo, snapshotHash, answer, bearer) {
     const now = Date.now();
     const patch = { last: { at: new Date(now).toISOString(), outcome: answer.outcome } };
     if (answer.result && typeof answer.result.sync_version === 'string' && answer.result.sync_version.length <= 40) patch.latest_version = answer.result.sync_version;
     const state = readJson(statePath);
     const boards = state.board && typeof state.board === 'object' ? state.board : {};
-    // A refused token, tracking off or agent access refused: no cached answer stands (the gate and the lines go quiet).
+    // A refused token, tracking off or agent access refused since Biddle's last answer: that is its answer now, and no cached
+    // board stands (the gate and the lines go quiet).
     if (['unauthorized', 'scope', 'off', 'denied'].includes(answer.outcome)) {
-      patch.backoff_until = now + BACKOFF_MS;
+      keepAnswer(bearer, now, { tracking: false, outcome: answer.outcome, why: answer.why });
       patch.board = {};
     }
     if (answer.outcome === 'ok') {
-      patch.backoff_until = 0;
       patch.sent = { ...(state.sent && typeof state.sent === 'object' ? state.sent : {}), [repo.toLowerCase()]: { hash: snapshotHash, at: now } };
       const board = boardOf(answer.result, now);
       if (board) patch.board = { ...boards, [repo.toLowerCase()]: board };
     }
     if (answer.outcome === 'refused') {
-      writeJson(skipPath, { ...readJson(skipPath), [repo.toLowerCase()]: now + SKIP_MS });
+      // Hidden from the person or removed since the answer that lists it: it leaves the list.
+      const last = lastAnswer(bearer);
+      if (last && last.tracking) writeJson(trackedPath, { ...last, repositories: last.repositories.filter((m) => m !== markOf(last.salt, repo)) });
       const { [repo.toLowerCase()]: _gone, ...rest } = boards;
       patch.board = rest;
     }
@@ -1028,13 +1148,10 @@ async function main() {
     }
   }
 
-  /** The last answer kept for a repository (remember), or null; none for a repository Biddle refused. */
+  /** The board kept for a repository (remember), or null; none for one Biddle's last answer does not list (keepAnswer). */
   function boardFor(repo) {
-    const key = repo.toLowerCase();
-    const skip = readJson(skipPath);
-    if (typeof skip[key] === 'number' && skip[key] > Date.now()) return null;
     const boards = readJson(statePath).board;
-    const b = boards && typeof boards === 'object' ? boards[key] : null;
+    const b = boards && typeof boards === 'object' ? boards[repo.toLowerCase()] : null;
     return b && typeof b === 'object' ? b : null;
   }
 
@@ -1042,13 +1159,20 @@ async function main() {
   async function sync(client, cwd, sessionKey, opts) {
     const t = token();
     if (!t.token) return { outcome: t.error === 'mode' ? 'bad_mode' : 'no_token' };
+    // Asked once the repository is known to be on github.com, and before anything is read of its branches.
+    let asked = 0;
+    const refusal = async (repo) => {
+      const from = Date.now();
+      const a = await answerNow(t.token, opts);
+      asked = Date.now() - from;
+      return refusalBy(a, repo);
+    };
+    const snap = await collect(cwd, { cherry: opts.cherry === true, refusal });
+    if (snap.skip) return { outcome: snap.skip, why: snap.why, snap };
+    // Where the agent waits (opts.fresh), the question and the report share the time one request may take.
+    const ms = opts.fresh ? NETWORK_TIMEOUT_MS - asked : NETWORK_TIMEOUT_MS;
     const state = readJson(statePath);
-    if (!opts.force && typeof state.backoff_until === 'number' && state.backoff_until > Date.now()) return { outcome: 'backoff' };
-    const snap = await collect(cwd, { cherry: opts.cherry === true });
-    if (snap.skip) return { outcome: snap.skip, snap };
     const key = snap.repo.toLowerCase();
-    const skip = readJson(skipPath);
-    if (!opts.force && typeof skip[key] === 'number' && skip[key] > Date.now()) return { outcome: 'skipped', snap };
     // A server older than contained_in refuses the whole report (invalid_input): the report is sent again once without it.
     // Only when that retry is accepted (the field was the cause) does every report to that server leave it out for a day
     // (state.json contained_off, by API base URL), so no turn sends twice. --check (opts.force) never uses the switch or the
@@ -1057,7 +1181,8 @@ async function main() {
     const carries = (b) => b.params.arguments.branches.some((x) => Array.isArray(x.contained_in));
     const hashBody = (b) => {
       const a = b.params.arguments;
-      return hashOf(JSON.stringify([a.branches, a.clone_key ?? null, a.complete, a.default_ahead ?? null]));
+      // Equal for this token and server only: what another one was sent says nothing of what this one has.
+      return hashOf(JSON.stringify([answerKey(t.token), a.branches, a.clone_key ?? null, a.complete, a.default_ahead ?? null]));
     };
     const server = apiBase();
     const offs = state.contained_off && typeof state.contained_off === 'object' ? state.contained_off : {};
@@ -1072,10 +1197,10 @@ async function main() {
     // (state.json contained_noretry): later reports of the session send once, never twice a turn.
     const noRetry = state.contained_noretry && typeof state.contained_noretry === 'object' ? state.contained_noretry[server] : null;
     const retried = Boolean(noRetry && noRetry.session === sessionKey && typeof noRetry.until === 'number' && noRetry.until > Date.now());
-    let answer = await send(body, t.token);
+    let answer = await send(body, t.token, ms);
     if (!opts.force && !retried && answer.outcome === 'error' && answer.result && answer.result.code === 'invalid_input' && carries(body)) {
       const retry = withoutContained(body);
-      answer = await send(retry, t.token);
+      answer = await send(retry, t.token, ms);
       if (answer.outcome !== 'ok') {
         try {
           const now = readJson(statePath).contained_noretry;
@@ -1097,7 +1222,7 @@ async function main() {
         }
       }
     }
-    remember(snap.repo, snapshotHash, answer);
+    remember(snap.repo, snapshotHash, answer, t.token);
     // sent_branches: how many branches the request carried (fitted under the server's size limit), for --check.
     return { ...answer, snap, sent_branches: body.params.arguments.branches.length };
   }
@@ -1171,15 +1296,27 @@ async function main() {
     return 0;
   }
 
-  // What the hook would send from here, and a count per fact; nothing is sent and no token is needed. Like the detached
+  /** Why nothing is sent, or was taken, in the person's words. */
+  const reasonOf = (outcome, r) => {
+    const say = {
+      no_repo: () => w.noRepo, not_github: () => w.notGithub, no_base: () => w.noBase(r.default_branch), unauthorized: () => w.unauthorized, scope: () => w.scope,
+      off: () => w.off, refused: () => w.refused, denied: () => w.denied(r.why), old_server: () => w.oldServer,
+    }[outcome];
+    return say ? say() : w.failed(r.why || outcome);
+  };
+
+  // What the hook would send from here, and a count per fact; nothing is sent or asked and no token is needed. Like the detached
   // report, it may run git cherry (and keep its answers in state.json) and makes the clone key's salt if there is none.
   if (args.includes('--print')) {
     const cwd = path.resolve(argOf(args, '--cwd') || process.cwd());
     const client = CLIENTS.includes(argOf(args, '--client')) ? argOf(args, '--client') : 'other';
     const out = (s) => process.stdout.write(`${s}\n`);
-    const snap = await collect(cwd, { cherry: true });
+    // By Biddle's last answer, whatever its age: from a repository it does not list nothing would be sent.
+    const t = token();
+    const last = t.token ? lastAnswer(t.token) : null;
+    const snap = await collect(cwd, { cherry: true, refusal: (repo) => (last ? refusalBy(last, repo) : null) });
     if (snap.skip) {
-      out({ no_repo: w.noRepo, not_github: w.notGithub, no_base: w.noBase(snap.default_branch) }[snap.skip] || w.failed(snap.skip));
+      out(reasonOf(snap.skip, snap));
       return 1;
     }
     // The counts describe the payload as printed (fitted under the server's size limit), not what git listed.
@@ -1191,6 +1328,7 @@ async function main() {
       in_default: { no: by('no'), local: by('local'), remote: by('remote'), unknown: by('unknown') },
       agent_worktree: shown.branches.filter((b) => b.agent_worktree).length,
       contained: snap.contained ? shown.branches.filter((b) => b.contained_in).length : null,
+      listed: last !== null,
     }));
     return 0;
   }
@@ -1203,7 +1341,9 @@ async function main() {
     }
     writeJson(credentialsPath, { token: t });
     fs.chmodSync(credentialsPath, 0o600);
-    updateState({ backoff_until: 0 });
+    // The next turn asks, whatever this token was told before.
+    fs.rmSync(trackedPath, { recursive: true, force: true });
+    updateState({ unanswered: null });
     process.stdout.write(`${w.loginSaved(credentialsPath)}\n`);
     return 0;
   }
@@ -1221,11 +1361,7 @@ async function main() {
     out(w.tokenOk(credentialsPath));
     const r = await sync(client, cwd, hashOf(`check:${cwd}`).slice(0, 16), { force: true, cherry: true });
     if (r.snap && r.snap.repo && r.snap.branches) out(w.repo(r.snap.repo, r.snap.default_branch, Number.isInteger(r.sent_branches) ? r.sent_branches : r.snap.branches.length));
-    const say = {
-      ok: () => w.sent(r.result), no_repo: () => w.noRepo, not_github: () => w.notGithub, no_base: () => w.noBase(r.snap.default_branch),
-      unauthorized: () => w.unauthorized, scope: () => w.scope, off: () => w.off, refused: () => w.refused, denied: () => w.denied(r.why),
-    }[r.outcome];
-    out(say ? say() : w.failed(r.why || r.outcome));
+    out(r.outcome === 'ok' ? w.sent(r.result) : reasonOf(r.outcome, { ...r.snap, why: r.why }));
     if (client === 'claude-code' || client === 'other') {
       out(gateOff(process.env) ? w.gateOff : w.gateOn);
       if (r.outcome === 'ok' && r.result) {
@@ -1245,7 +1381,7 @@ async function main() {
     const sessionKey = argOf(args, '--session-key');
     if (!CLIENTS.includes(client) || !cwd || !sessionKey) return 0;
     // The detached child: the one hook path where git cherry runs (nothing waits on it).
-    await sync(client, cwd, sessionKey, { force: false, cherry: true });
+    await sync(client, cwd, sessionKey, { force: false, cherry: true, askAgain: args.includes('--ask-again') });
     return 0;
   }
 
@@ -1304,7 +1440,8 @@ async function main() {
   let decision = { block: false, branches: [] };
   let gated = [];
   let ownGated = false;
-  if (gate && event === 'Stop' && input.stop_hook_active !== true && token().token) {
+  const bearer = token().token;
+  if (gate && event === 'Stop' && input.stop_hook_active !== true && bearer) {
     const where = await whereGit(gitWithin(SESSION_GIT_BUDGET_MS), cwd);
     const askedNow = askedRecord();
     // A repository whose candidates are all settled takes the 0.1.0 path (no waiting for a fresh answer).
@@ -1314,19 +1451,26 @@ async function main() {
     for (const g of gated) if (where && g.common === where.common) g.dir = cwd;
     ownGated = Boolean(where) && gated.some((g) => g.common === where.common);
   }
+  // The question the gated repositories share, then their reports; the session's own report starts in between, waiting for the
+  // question (at most QUESTION_WAIT_MS) and for no report, so a Stop that is slow or interrupted does not lose it.
+  const question = gated.length > 0 ? answerNow(bearer, {}) : null;
+  const reports = Promise.all(gated.map((g) => sync(client, g.dir, sessionKey, { force: false, fresh: true }).catch(() => ({ outcome: 'error' }))));
   if (!ownGated) {
+    if (question) await Promise.race([question, new Promise((resolve) => { setTimeout(resolve, QUESTION_WAIT_MS).unref(); })]);
+    // SessionEnd has no later turn, and a question this Stop asked for other repositories is no reason to drop this report.
+    const askAgain = event === 'SessionEnd' || asking !== null;
     if (args.includes('--foreground')) {
-      await sync(client, cwd, sessionKey, { force: false });
+      await sync(client, cwd, sessionKey, { force: false, askAgain });
     } else {
-      const child = cp.spawn(process.execPath, [path.resolve(process.argv[1]), '--send', '--client', client, '--cwd', cwd, '--session-key', sessionKey], {
+      const child = cp.spawn(process.execPath, [path.resolve(process.argv[1]), '--send', '--client', client, '--cwd', cwd, '--session-key', sessionKey, ...(askAgain ? ['--ask-again'] : [])], {
         detached: true, stdio: 'ignore', windowsHide: true,
       });
       child.on('error', () => {});
       child.unref();
     }
   }
+  const results = await reports;
   if (gated.length > 0) {
-    const results = await Promise.all(gated.map((g) => sync(client, g.dir, sessionKey, { force: false, fresh: true }).catch(() => ({ outcome: 'error' }))));
     const record = askedRecord();
     const parts = [];
     const seen = [];

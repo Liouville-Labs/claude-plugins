@@ -1,0 +1,23 @@
+{
+  "name": "biddle-assistant",
+  "displayName": "Biddle for assistants",
+  "version": "0.1.1",
+  "description": "Lets your assistant read your team's record in Biddle as you: what is waiting on you and since when, what changed, where a piece of work stands and who to ask. Four skills and Biddle's MCP server as a remote connector; no hooks, no scripts.",
+  "author": {
+    "name": "Biddle",
+    "url": "https://askbiddle.ai"
+  },
+  "homepage": "https://askbiddle.ai",
+  "repository": "https://github.com/Liouville-Labs/claude-plugins",
+  "license": "MIT",
+  "keywords": [
+    "biddle",
+    "team-status",
+    "slack",
+    "github",
+    "mcp"
+  ],
+  "privacyPolicyUrl": "https://askbiddle.ai/privacy",
+  "termsOfServiceUrl": "https://askbiddle.ai/terms",
+  "documentationUrl": "https://askbiddle.ai/docs/agents"
+}
