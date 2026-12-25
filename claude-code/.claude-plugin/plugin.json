@@ -1,7 +1,7 @@
 {
   "name": "biddle",
   "displayName": "Biddle",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Keeps a list of the work you ask your agent for, private unless you share it, and where each piece stands in GitHub: Biddle's MCP server, the work-tracking skill, and a hook that reports your unmerged branches.",
   "author": {
     "name": "Biddle",

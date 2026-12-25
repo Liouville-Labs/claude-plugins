@@ -1,7 +1,8 @@
 {
   "hooks": {
     "SessionStart": [
-      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 5}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 5}]},
+      {"hooks": [{"type": "command", "command": "command -v node >/dev/null 2>&1 || exit 0; exec \"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-wait", "asyncRewake": true, "timeout": 604800}]}
     ],
     "UserPromptSubmit": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 5}]}
@@ -10,19 +11,23 @@
       {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window pre 2>/dev/null || true", "timeout": 5}]}
     ],
     "PostToolUse": [
-      {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window post 2>/dev/null || true", "timeout": 5}]}
+      {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window post 2>/dev/null || true", "timeout": 5}]},
+      {"matcher": "^mcp__.*[Bb][Ii][Dd][Dd][Ll][Ee].*__wait_for_answer$", "hooks": [{"type": "command", "command": "command -v node >/dev/null 2>&1 || exit 0; exec \"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-wait", "asyncRewake": true, "timeout": 604800},
+        {"type": "command", "command": "command -v node >/dev/null 2>&1 || { grep -q 'state[^a-z]*watching' && printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Biddle: the hook cannot check for the answer, or cannot any more (no saved token or one Biddle refused, BIDDLE_WAKE is off, or no Node), so this session will not be woken when it comes. Tell your person the answer has to be checked later, with wait_for_answer and the item alone.\"}}'; exit 0; }; \"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-wait --say 2>/dev/null || true", "timeout": 5}]}
     ],
     "PostToolUseFailure": [
       {"matcher": "Bash|EnterWorktree", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-window post 2>/dev/null || true", "timeout": 5}]}
     ],
     "Stop": [
-      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]},
+      {"hooks": [{"type": "command", "command": "command -v node >/dev/null 2>&1 || exit 0; exec \"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-wait", "asyncRewake": true, "timeout": 604800}]}
     ],
     "PreCompact": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
     ],
     "SessionEnd": [
-      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-sync --client claude-code 2>/dev/null || true", "timeout": 10}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/biddle-wait 2>/dev/null || true", "timeout": 5}]}
     ]
   }
 }

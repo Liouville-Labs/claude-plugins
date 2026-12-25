@@ -54,7 +54,7 @@
 //
 // Node 18 or later, no dependencies. Written with dynamic imports so it runs as CommonJS or as ESM.
 
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 const DEFAULT_API = 'https://api.askbiddle.ai';
 const GIT_BUDGET_MS = 2000;
 const NETWORK_TIMEOUT_MS = 5000;
@@ -351,13 +351,15 @@ async function main() {
     return typeof t === 'string' && TOKEN_PATTERN.test(t) ? { token: t } : { error: 'none' };
   }
 
+  /**
+   * Where the token goes: Biddle, or a server on this computer (the tests). A repository's own settings can set BIDDLE_API_URL,
+   * so any other value is as if unset (the same rule in biddle-wait).
+   */
   function apiBase() {
-    const raw = process.env.BIDDLE_API_URL || DEFAULT_API;
     try {
-      const u = new URL(raw);
-      const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
-      if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) return DEFAULT_API;
-      return u.origin;
+      const u = new URL(process.env.BIDDLE_API_URL || DEFAULT_API);
+      const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+      return loopback && ['http:', 'https:'].includes(u.protocol) ? u.origin : DEFAULT_API;
     } catch {
       return DEFAULT_API;
     }
@@ -777,6 +779,7 @@ async function main() {
     try {
       res = await fetch(`${apiBase()}/mcp`, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bearer}`, 'user-agent': `biddle-sync/${VERSION}` },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(Math.max(1, ms)),
